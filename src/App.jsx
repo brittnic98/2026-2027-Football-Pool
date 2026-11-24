@@ -277,6 +277,14 @@ function defaultDeadlinesFor(gameDays, gameDates, gameKickoffs) {
   return out;
 }
 
+// "Sun 11:42 AM ET"
+function fmtSavedET(iso) {
+  if (!iso) return "";
+  return new Date(iso).toLocaleString("en-US", {
+    timeZone: ET_ZONE, weekday: "short", hour: "numeric", minute: "2-digit",
+  }) + " ET";
+}
+
 function isWeekRevealed(config) {
   if (!config) return false;
   if (config.locked) return true;
@@ -345,22 +353,27 @@ async function fetchWeekFromESPN(week, year, seasonType) {
   return { games, results, mnfIndices, thuIndices, gameDays, gameDates, gameKickoffs, mnfActual };
 }
 
+// A blank (or non-numeric) Monday Night guess means "no guess" — never 0.
+function parseMnfGuess(pk) {
+  if (!pk) return null;
+  const raw = String(pk.mnfGuess ?? "").trim();
+  if (raw === "") return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
+// Closest to the actual combined Monday Night total WITHOUT going over wins
+// (an exact guess counts as not over). If every guess went over, the closest
+// guess wins instead. Players with no guess are skipped.
 function tiebreak(candidates, mnfGuesses, mnfActual) {
   if (candidates.length <= 1 || mnfActual == null) return candidates;
   const withGuess = candidates.filter((c) => mnfGuesses[c] != null);
   if (withGuess.length === 0) return candidates;
   const notOver = withGuess.filter((c) => mnfGuesses[c] <= mnfActual);
   const pool = notOver.length > 0 ? notOver : withGuess;
-  let best = -Infinity;
-  let winners = [];
-  pool.forEach((c) => {
-    const diff = notOver.length > 0
-      ? mnfActual - mnfGuesses[c]
-      : -Math.abs(mnfActual - mnfGuesses[c]);
-    if (diff > best) { best = diff; winners = [c]; }
-    else if (diff === best) { winners.push(c); }
-  });
-  return winners;
+  const dist = (c) => Math.abs(mnfActual - mnfGuesses[c]);
+  const best = Math.min(...pool.map(dist));
+  return pool.filter((c) => dist(c) === best);
 }
 
 function computeWeekScores(config, picks, players) {
@@ -626,7 +639,7 @@ function FootballPool() {
       if (tied.length > 1 && c.mnfActual != null) {
         const guesses = {};
         players.forEach((p) => {
-          if (picks[p]) guesses[p] = Number(picks[p].mnfGuess);
+          guesses[p] = parseMnfGuess(picks[p]);
         });
         tied = tiebreak(tied, guesses, c.mnfActual);
       }
@@ -693,7 +706,7 @@ function FootballPool() {
     setSaveState("saving");
     setModal({ type: "saving", title: "Saving your picks…" });
     const key = picksKey(week, activePlayer);
-    const toSave = myPicks;
+    const toSave = { ...myPicks, savedAt: new Date().toISOString() };
     const wrote = await set(key, toSave);
     // Read it back so "saved" means it's really in the database
     let verified = false;
@@ -737,7 +750,7 @@ function FootballPool() {
     if (tied.length > 1 && config && config.mnfActual != null) {
       const guesses = {};
       players.forEach((p) => {
-        if (allPicksThisWeek[p]) guesses[p] = Number(allPicksThisWeek[p].mnfGuess);
+        guesses[p] = parseMnfGuess(allPicksThisWeek[p]);
       });
       tied = tiebreak(tied, guesses, config.mnfActual);
     }
@@ -1825,6 +1838,21 @@ function AdminTab({ config, saveConfig, players, setPlayers, allPicksThisWeek, w
           <span className="text-[10px] text-slate-600">auto-fills once synced games marked MNF are final</span>
         </div>
 
+        <label className="flex items-start gap-2 mt-3 text-xs text-slate-400">
+          <input
+            type="checkbox"
+            checked={!!config.showMnfGuesses}
+            onChange={(e) => saveConfig({ ...config, showMnfGuesses: e.target.checked })}
+            className="mt-0.5"
+          />
+          <span>
+            Show everyone's Monday Night guesses on the Picks by Week tab
+            <span className="block text-[10px] text-slate-600">
+              Stays hidden until Monday Night locks, even with this on. Closest without going over wins.
+            </span>
+          </span>
+        </label>
+
         <label className="flex items-center gap-2 mt-3 text-xs text-slate-400">
           <input
             type="checkbox"
@@ -1959,7 +1987,16 @@ function PickStatusTab({ players, config, allPicksThisWeek, week }) {
           const missing = validGames.filter((g) => !(pk?.picks?.[g.i] && pk.picks[g.i].team)).length;
           return (
             <div key={p} className="flex items-center justify-between px-3 py-2">
-              <span className="text-sm text-slate-200">{p}</span>
+              <div>
+                <span className="text-sm text-slate-200">{p}</span>
+                <p className="text-[10px] text-slate-500">
+                  {pk
+                    ? pk.savedAt
+                      ? `Saved ${fmtSavedET(pk.savedAt)}`
+                      : "Saved before timestamps were added"
+                    : "No picks saved yet"}
+                </p>
+              </div>
               {missing === 0 ? (
                 <span className="text-[10px] bg-emerald-400 text-slate-950 font-bold px-1.5 py-0.5 rounded">ALL SET</span>
               ) : (
@@ -1994,6 +2031,11 @@ function EveryonePicksTab({ players, config, allPicksThisWeek, week, weekScoresN
       </div>
     );
   }
+
+  const mnfIdx = getMnfIndices(config);
+  const mnfLocked = mnfIdx.length > 0 && mnfIdx.every((i) => isGameLocked(config, i));
+  const topScore = Math.max(0, ...players.map((p) => weekScoresNow[p] || 0));
+  const tiedAtTop = players.filter((p) => topScore > 0 && (weekScoresNow[p] || 0) === topScore);
 
   return (
     <div className="mt-6 space-y-8">
@@ -2087,11 +2129,81 @@ function EveryonePicksTab({ players, config, allPicksThisWeek, week, weekScoresN
         </div>
         {weekWinners.length > 0 && (
           <p className="text-xs text-slate-500 mt-2">
-            {weekWinners.length > 1 ? "Tie broken by " : "Winner determined by "}
-            points, then Monday Night tiebreaker (closest to actual without going over).
+            {weekWinners.length > 1
+              ? "Tied for the win — if the Monday Night total is in, these guesses are equally close (or missing), so the win is shared."
+              : tiedAtTop.length > 1
+              ? "Won the Monday Night tiebreaker (closest without going over)."
+              : "Winner determined by points."}
           </p>
         )}
       </section>
+
+      {config.showMnfGuesses && (
+        <section>
+          <h2 className="text-xs uppercase tracking-widest text-slate-500 font-mono mb-2">
+            Monday Night tiebreaker — Week {week}
+          </h2>
+          {mnfIdx.length === 0 ? (
+            <p className="text-xs text-slate-500">No Monday Night game is set for this week.</p>
+          ) : !mnfLocked ? (
+            <p className="text-xs text-slate-500 bg-slate-900 border border-slate-800 rounded-lg px-3 py-3">
+              Everyone's guesses will show here once Monday Night locks.
+            </p>
+          ) : (
+            <>
+              <p className="text-[11px] text-slate-600 mb-2">
+                Closest to the actual combined Monday Night score without going over wins. If everyone went over, the closest guess wins.
+              </p>
+              {config.mnfActual != null && (
+                <p className="text-sm text-slate-300 mb-2">
+                  Actual combined score: <span className="font-mono font-bold text-amber-400">{config.mnfActual}</span>
+                </p>
+              )}
+              <div className="bg-slate-900 border border-slate-800 rounded-lg divide-y divide-slate-800">
+                {players.map((p) => {
+                  const guess = parseMnfGuess(allPicksThisWeek[p]);
+                  const diff = guess != null && config.mnfActual != null ? config.mnfActual - guess : null;
+                  const tiedLead = tiedAtTop.length > 1 && tiedAtTop.includes(p);
+                  const tiebreakDecided = tiedAtTop.length > 1 && config.mnfActual != null;
+                  const isTiebreakWinner = tiebreakDecided && weekWinners.includes(p);
+                  return (
+                    <div
+                      key={p}
+                      className={`flex items-center justify-between px-3 py-2 ${
+                        isTiebreakWinner ? "ring-2 ring-inset ring-emerald-400 bg-emerald-400/10" : ""
+                      }`}
+                    >
+                      <span className="text-sm text-slate-200">
+                        {p}
+                        {isTiebreakWinner ? (
+                          <span className="ml-2 text-[10px] bg-amber-400 text-slate-950 font-bold px-1.5 py-0.5 rounded">WIN</span>
+                        ) : (
+                          tiedLead && (
+                            <span className="ml-2 text-[10px] bg-sky-500 text-slate-950 font-bold px-1.5 py-0.5 rounded">TIED FOR LEAD</span>
+                          )
+                        )}
+                      </span>
+                      <span className="font-mono text-sm text-slate-300">
+                        {guess == null ? <span className="text-slate-600">no guess</span> : guess}
+                        {diff != null && (
+                          <span className="ml-2 text-[10px] text-slate-500">
+                            {diff === 0 ? "exact" : diff > 0 ? `${diff} under` : `${-diff} over`}
+                          </span>
+                        )}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+              {tiedAtTop.length > 1 && config.mnfActual != null && weekWinners.length > 1 && (
+                <p className="text-xs text-slate-500 mt-2">
+                  Those guesses are equally close, so they share the win.
+                </p>
+              )}
+            </>
+          )}
+        </section>
+      )}
     </div>
   );
 }
